@@ -194,7 +194,7 @@ Local smoke test (mock upstream, no real key needed): `npm test`
 | `400 invalid_request_error` mentioning `stream_options` | Set `DISABLE_STREAM_USAGE=1` |
 | `400` mentioning `max_tokens` (newer OpenAI models) | Set `USE_MAX_COMPLETION_TOKENS=1` |
 | `400` mentioning `temperature`/`top_p` | Reasoning model: set `STRIP_SAMPLING_PARAMS=1` |
-| Empty/truncated replies, timeouts | Raise `API_TIMEOUT_MS`; check proxy logs (`journalctl -u claude-proxy` / `docker compose logs`) |
+| Empty/truncated replies, timeouts | Raise `API_TIMEOUT_MS`. The proxy writes a single one-line log file `proxy.log` at startup (`proxy active: <listen-url> -> <upstream-url> model=<model>`) and logs nothing per-request — errors are returned to Claude Code directly |
 | Claude Code says requests use `claude-*` with unknown model | Set `ANTHROPIC_MODEL` + `ANTHROPIC_SMALL_FAST_MODEL` (section 3) |
 
 ## 7. Limitations

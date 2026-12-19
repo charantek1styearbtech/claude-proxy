@@ -8,8 +8,8 @@
  * OpenRouter, Mistral, Ollama, a gateway, ...).
  */
 import http from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { dirname, join, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
@@ -65,7 +65,8 @@ const cfg = {
   stripSamplingParams: truthy(env.STRIP_SAMPLING_PARAMS),
   timeoutMs: intEnv('REQUEST_TIMEOUT_MS', 600_000),
   bodyLimit: intEnv('BODY_LIMIT_BYTES', 64 * 1024 * 1024),
-  logRequests: env.LOG_REQUESTS !== '0',
+  // The ONLY log output: one file, one startup line. Set LOG_FILE=none to disable.
+  logFile: env.LOG_FILE === undefined ? 'proxy.log' : env.LOG_FILE,
 };
 
 function normalizeBase(raw) {
@@ -556,7 +557,6 @@ async function handleMessages(req, res) {
     if (timer) clearTimeout(timer);
     if (clientGone) return;
     const msg = e.name === 'AbortError' ? 'Upstream request timed out' : `Cannot reach upstream: ${e.message}`;
-    console.error(`[proxy] ${msg}`);
     anthropicError(res, e.name === 'AbortError' ? 504 : 502, 'api_error', msg);
     return;
   }
@@ -564,14 +564,12 @@ async function handleMessages(req, res) {
 
   if (!upstream.ok) {
     const message = await upstreamErrorMessage(upstream);
-    if (cfg.logRequests) console.log(`[proxy] POST /v1/messages model=${resolvedModel} upstream_status=${upstream.status} ${Date.now() - started}ms`);
     anthropicError(res, upstream.status, errorTypeForStatus(upstream.status), message);
     return;
   }
 
   if (!isStream) {
     const data = await upstream.json().catch(() => ({}));
-    if (cfg.logRequests) console.log(`[proxy] POST /v1/messages model=${requestedModel}->${resolvedModel} status=200 ${Date.now() - started}ms`);
     sendJson(res, 200, convertNonStreamResponse(data, requestedModel, inputTokens));
     return;
   }
@@ -611,7 +609,6 @@ async function handleMessages(req, res) {
     if (!clientGone) writer.fail(`Upstream stream interrupted: ${e.message}`);
   } finally {
     clearInterval(pingTimer);
-    if (cfg.logRequests) console.log(`[proxy] POST /v1/messages (stream) model=${requestedModel}->${resolvedModel} status=200 ${Date.now() - started}ms`);
     if (!res.writableEnded) res.end();
   }
 }
@@ -677,12 +674,28 @@ if (missing.length) {
   process.exit(1);
 }
 
-server.listen(cfg.port, cfg.host, () => {
-  console.log(`[proxy] listening on http://${cfg.host}:${cfg.port}`);
-  console.log(`[proxy] upstream: ${cfg.upstreamBase}`);
-  console.log(`[proxy] default model: ${cfg.defaultModel || '(passthrough / per-alias env)'}`);
-  console.log(`[proxy] proxy auth: ${cfg.proxyKey ? 'enabled (PROXY_API_KEY)' : 'disabled — set PROXY_API_KEY if exposed beyond localhost'}`);
-});
+// Single log file, single line, rewritten on every start:
+//   <timestamp> proxy active: http://<host>:<port> -> <upstream base> model=<model>
+// No other logging anywhere (no per-request logs, no console output).
+function writeActiveLog() {
+  const name = (cfg.logFile || '').trim();
+  if (!name || ['none', 'off', '-'].includes(name.toLowerCase())) return;
+  const models = [...new Set([
+    cfg.defaultModel, cfg.sonnetModel, cfg.opusModel, cfg.haikuModel,
+    ...Object.values(cfg.modelMap),
+  ].filter(Boolean))];
+  const line =
+    `${new Date().toISOString()} proxy active: ` +
+    `http://${cfg.host}:${cfg.port} -> ${cfg.upstreamBase} ` +
+    `model=${models.length ? models.join(',') : '(passthrough)'}\n`;
+  try {
+    writeFileSync(isAbsolute(name) ? name : join(here, name), line);
+  } catch (e) {
+    console.error(`[proxy] could not write log file "${name}": ${e.message}`);
+  }
+}
+
+server.listen(cfg.port, cfg.host, writeActiveLog);
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => server.close(() => process.exit(0)));
 }

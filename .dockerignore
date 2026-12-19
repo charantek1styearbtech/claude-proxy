@@ -1,4 +1,5 @@
 .env
 node_modules/
+proxy.log
 test/
 README.md

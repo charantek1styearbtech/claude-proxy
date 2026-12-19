@@ -5,6 +5,7 @@
  * tool_result history) and streaming (thinking/text/tool_calls) translation.
  */
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -99,6 +100,13 @@ async function waitForHealth() {
 try {
   await waitForHealth();
   ok('health endpoint');
+
+  const logLines = readFileSync(join(proxyDir, 'proxy.log'), 'utf8').trim().split('\n');
+  assert.equal(logLines.length, 1, `proxy.log must have exactly one line: ${JSON.stringify(logLines)}`);
+  assert.ok(logLines[0].includes('proxy active:'), logLines[0]);
+  assert.ok(logLines[0].includes(`http://127.0.0.1:${proxyPort} -> http://127.0.0.1:${mockPort}/v1`), logLines[0]);
+  assert.ok(logLines[0].includes('model=mock-model'), logLines[0]);
+  ok('single startup log file proxy.log (listen URL -> upstream URL, model)');
 
   const models = await (await fetch(`${base}/v1/models`, { headers: auth })).json();
   assert.ok(models.data.some((m) => m.id === 'mock-model'), JSON.stringify(models));
