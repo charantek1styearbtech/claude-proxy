@@ -1,0 +1,22 @@
+# Render Blueprint for claude-proxy.
+# Create via: Render Dashboard -> New -> Blueprint -> select this repo.
+# Render reads this file, prompts for the sync:false values below, and
+# provisions the service. Manual equivalent: New Web Service -> Docker ->
+# plan "Free" -> add the same env vars -> Health Check Path = /health.
+services:
+  - type: web
+    name: claude-proxy
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: UPSTREAM_BASE_URL
+        sync: false # e.g. https://api.deepseek.com/v1
+      - key: UPSTREAM_API_KEY
+        sync: false # secret — entered in the dashboard, never committed
+      - key: DEFAULT_MODEL
+        sync: false # e.g. deepseek-chat — exact id from your provider
+      - key: PROXY_API_KEY
+        generateValue: true # Render generates it; copy it for ANTHROPIC_API_KEY

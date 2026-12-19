@@ -58,21 +58,18 @@ Claude Code runs on the same VPS.
 Runs the same code on Railway's free plan ($5/mo usage credits, no card
 required). The proxy is tiny, so normal use costs cents of credit.
 
-1. Push this repo to GitHub. **This project lives in the `claude-proxy/`
-   subfolder of a monorepo** — Railway must build from there, not the
-   repo root (the root has a different Dockerfile for the desktop app).
-2. Railway → New Project → Deploy from GitHub repo → select this repo.
-3. On the new service: **Settings → Source → Root Directory** =
-   `claude-proxy`. Railway then auto-detects `claude-proxy/Dockerfile`;
+1. Railway → New Project → Deploy from GitHub repo → select this repo
+   (this repo's root *is* the proxy folder, so no Root Directory setting
+   is needed). Railway auto-detects the `Dockerfile`;
    `railway.toml` in this folder pins the same builder and sets the
    `/health` healthcheck.
-4. **Variables** tab — set:
+2. **Variables** tab — set:
    - `UPSTREAM_BASE_URL`, `UPSTREAM_API_KEY`, `DEFAULT_MODEL`, `PROXY_API_KEY`
    - Do **not** set `PORT` (Railway injects it; the app listens on it)
      and do **not** set `HOST=127.0.0.1` (must stay `0.0.0.0`).
-5. **Settings → Networking → Generate Domain** — you get
+3. **Settings → Networking → Generate Domain** — you get
    `https://<service>.up.railway.app` (Free plan: no custom domains).
-6. Point Claude Code at it (from any machine):
+4. Point Claude Code at it (from any machine):
    `ANTHROPIC_BASE_URL=https://<service>.up.railway.app`,
    `ANTHROPIC_API_KEY=<PROXY_API_KEY>`, `ANTHROPIC_MODEL=<DEFAULT_MODEL>`.
 
@@ -80,9 +77,35 @@ Notes: on the Free plan the service sleeps after 5–10 minutes without
 outbound traffic and wakes on the next request (a few seconds' delay);
 Hobby ($5/mo) runs always-on. If the deploy fails with the app not
 starting, check the deploy logs — the usual cause is a missing/wrong
-variable from step 4 (the app exits immediately and says which one).
+variable from step 2 (the app exits immediately and says which one).
 
-### Option C — Plain Node + systemd
+### Option C — Render (free plan)
+
+1. Render Dashboard → **New → Blueprint** → select this repo. Render
+   reads `render.yaml`, prompts for `UPSTREAM_BASE_URL`,
+   `UPSTREAM_API_KEY` and `DEFAULT_MODEL`, generates `PROXY_API_KEY`,
+   then provisions a **Free** Docker web service with `/health` checks.
+   (Manual alternative: New → Web Service → connect repo → Docker →
+   Free plan → same env vars.)
+2. When the deploy goes live you get `https://<service>.onrender.com`.
+   Pick a region close to your upstream provider for lowest latency.
+3. Point Claude Code at it:
+   `ANTHROPIC_BASE_URL=https://<service>.onrender.com`,
+   `ANTHROPIC_API_KEY=<generated PROXY_API_KEY>`,
+   `ANTHROPIC_MODEL=<DEFAULT_MODEL>`, `API_TIMEOUT_MS=600000`.
+
+Free-plan behavior to expect (from Render's docs): the service spins
+down after 15 minutes without inbound traffic and takes **~1 minute**
+to spin back up — the first Claude Code prompt after a break hangs
+about a minute (the high `API_TIMEOUT_MS` above covers this). Keeping
+it awake 24/7 with an external pinger (e.g. UptimeRobot hitting
+`/health` every 5–10 min) is possible: always-on uses ~730 of the 750
+free instance-hours/month. Also note the 5GB/mo bandwidth included on
+the Hobby workspace — heavy Claude Code context traffic can exceed
+it, after which Render bills overage (with a card on file) or suspends
+free services for the rest of the month (without one).
+
+### Option D — Plain Node + systemd
 
 Requires Node ≥ 18 (`node -v`). On older Ubuntu images install Node 22
 via NodeSource, or just use Docker above.
