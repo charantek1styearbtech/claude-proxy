@@ -1,0 +1,15 @@
+services:
+  claude-proxy:
+    build: .
+    container_name: claude-proxy
+    restart: unless-stopped
+    env_file: .env
+    # Loopback-only on the host: Claude Code runs on the same VPS, so the
+    # proxy never needs to be reachable from the internet.
+    ports:
+      - "127.0.0.1:8787:8787"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

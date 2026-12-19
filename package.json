@@ -1,0 +1,15 @@
+{
+  "name": "claude-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight Anthropic Messages API -> OpenAI-compatible proxy for Claude Code. Zero dependencies.",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

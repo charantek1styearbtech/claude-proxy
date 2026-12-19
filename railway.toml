@@ -1,0 +1,15 @@
+# Railway "config as code" for claude-proxy.
+# Railway also auto-detects the Dockerfile, so these settings are a
+# convenience — the equivalent dashboard settings are documented in README.md.
+# (Railway has marked config-as-code legacy/EOL 2027-01-01; dashboard
+# settings below keep working regardless.)
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3
