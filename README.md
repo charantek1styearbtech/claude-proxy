@@ -28,11 +28,20 @@ Fill in at minimum:
 |---|---|
 | `UPSTREAM_BASE_URL` | Your endpoint **without** `/chat/completions`, e.g. `https://api.deepseek.com/v1` |
 | `UPSTREAM_API_KEY` | Your upstream API key (stays only on the server) |
+| `UPSTREAM_API_KEYS` | Optional: comma-separated key pool for round-robin distribution (see below) |
 | `DEFAULT_MODEL` | The upstream model id all Claude models map to, e.g. `deepseek-chat` |
 | `PROXY_API_KEY` | Secret clients must send. Claude Code will use it as `ANTHROPIC_API_KEY` |
 
 Optional: `SONNET_MODEL` / `OPUS_MODEL` / `HAIKU_MODEL` for per-alias
 mapping, or `MODEL_MAP={"claude-sonnet-4-5":"<id>"}` for exact overrides.
+
+**Multiple upstream keys (load distribution):** set
+`UPSTREAM_API_KEYS=key1,key2,key3` instead of a single `UPSTREAM_API_KEY`.
+Requests rotate round-robin evenly across the pool — no per-key caps or
+cooldowns. A `429`, `401`/`403`, or `5xx` from one key retries the next key
+transparently before responding.
+On Render, add `UPSTREAM_API_KEYS` in the dashboard env (comma-separated)
+and redeploy; `/health` shows `upstream_key_count` and per-key request counts.
 See `.env.example` for provider quirks (`USE_MAX_COMPLETION_TOKENS`,
 `DISABLE_STREAM_USAGE`, `STRIP_SAMPLING_PARAMS`, `UPSTREAM_EXTRA_HEADERS`).
 

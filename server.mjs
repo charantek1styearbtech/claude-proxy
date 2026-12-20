@@ -46,11 +46,26 @@ function intEnv(name, fallback) {
 }
 const truthy = (v) => ['1', 'true', 'yes'].includes(String(v ?? '').toLowerCase());
 
+function parseKeyList(raw) {
+  const out = [];
+  for (const part of String(raw || '').split(/[,\n]/)) {
+    const k = part.trim();
+    if (k && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+const singleUpstreamKey = env.UPSTREAM_API_KEY || env.OPENAI_API_KEY || '';
+const upstreamKeys = parseKeyList(env.UPSTREAM_API_KEYS);
+if (!upstreamKeys.length && singleUpstreamKey) upstreamKeys.push(singleUpstreamKey);
+
 const cfg = {
   port: intEnv('PORT', 8787),
   host: env.HOST || '0.0.0.0',
   upstreamBase: normalizeBase(env.UPSTREAM_BASE_URL || env.OPENAI_BASE_URL || ''),
-  upstreamKey: env.UPSTREAM_API_KEY || env.OPENAI_API_KEY || '',
+  upstreamKey: singleUpstreamKey,
+  // Multiple upstream keys are pooled round-robin so load spreads evenly
+  // across keys. Single key works as before.
+  upstreamKeys,
   proxyKey: env.PROXY_API_KEY || '',
   defaultModel: env.DEFAULT_MODEL || env.MODEL || env.UPSTREAM_MODEL || '',
   sonnetModel: env.SONNET_MODEL || '',
@@ -468,12 +483,34 @@ class AnthropicStream {
   }
 }
 
+// ------------------------------------------------------------- key pool (round-robin)
+// Requests rotate evenly across upstream keys. If an attempt fails with a
+// retryable error, the next key in rotation is tried transparently.
+const RETRYABLE_UPSTREAM_STATUS = new Set([401, 403, 429, 500, 502, 503, 504, 529]);
+const keyPool = cfg.upstreamKeys.map((key) => ({ key, requests: 0 }));
+let rrIndex = 0;
+
+function pickUpstreamKey(tried) {
+  for (let i = 0; i < keyPool.length; i++) {
+    const pos = (rrIndex + i) % keyPool.length;
+    const state = keyPool[pos];
+    if (tried.has(state.key)) continue;
+    state.requests += 1;
+    rrIndex = (pos + 1) % keyPool.length;
+    return state;
+  }
+  return null;
+}
+function keyPoolStatus() {
+  return keyPool.map((state, index) => ({ index, requests: state.requests }));
+}
+
 // ------------------------------------------------------------------- upstream
 function upstreamUrl(suffix) { return `${cfg.upstreamBase}/${suffix}`; }
-function upstreamHeaders() {
+function upstreamHeaders(key = cfg.upstreamKeys[0] || '') {
   return {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${cfg.upstreamKey}`,
+    Authorization: `Bearer ${key}`,
     ...(typeof cfg.extraHeaders === 'object' && cfg.extraHeaders ? cfg.extraHeaders : {}),
   };
 }
@@ -547,24 +584,46 @@ async function handleMessages(req, res) {
   res.on('close', () => { if (!res.writableEnded) { clientGone = true; controller.abort(); } });
   const timer = isStream ? null : setTimeout(() => controller.abort(), cfg.timeoutMs);
 
-  let upstream;
-  try {
-    upstream = await fetch(upstreamUrl('chat/completions'), {
-      method: 'POST', headers: upstreamHeaders(),
-      body: JSON.stringify(upstreamBody), signal: controller.signal,
-    });
-  } catch (e) {
-    if (timer) clearTimeout(timer);
-    if (clientGone) return;
-    const msg = e.name === 'AbortError' ? 'Upstream request timed out' : `Cannot reach upstream: ${e.message}`;
-    anthropicError(res, e.name === 'AbortError' ? 504 : 502, 'api_error', msg);
-    return;
+  // Round-robin across upstream keys. Retryable failures (429/401/403/5xx,
+  // network errors) retry on the next eligible key — nothing has been sent
+  // to the client yet at this point, for both streaming and non-streaming.
+  let upstream = null;
+  let lastFailure = null; // { status, message }
+  const triedKeys = new Set();
+  const maxAttempts = Math.max(1, keyPool.length);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const picked = pickUpstreamKey(triedKeys);
+    if (!picked) break;
+    triedKeys.add(picked.key);
+    let resp;
+    try {
+      resp = await fetch(upstreamUrl('chat/completions'), {
+        method: 'POST', headers: upstreamHeaders(picked.key),
+        body: JSON.stringify(upstreamBody), signal: controller.signal,
+      });
+    } catch (e) {
+      if (clientGone) { if (timer) clearTimeout(timer); return; }
+      lastFailure = {
+        status: e.name === 'AbortError' ? 504 : 502,
+        message: e.name === 'AbortError' ? 'Upstream request timed out' : `Cannot reach upstream: ${e.message}`,
+      };
+      if (e.name === 'AbortError') break;
+      continue;
+    }
+    if (resp.ok) {
+      upstream = resp;
+      break;
+    }
+    const message = await upstreamErrorMessage(resp);
+    lastFailure = { status: resp.status, message };
+    if (!RETRYABLE_UPSTREAM_STATUS.has(resp.status)) break;
   }
   if (timer) clearTimeout(timer);
+  if (clientGone) return;
 
-  if (!upstream.ok) {
-    const message = await upstreamErrorMessage(upstream);
-    anthropicError(res, upstream.status, errorTypeForStatus(upstream.status), message);
+  if (!upstream) {
+    const failure = lastFailure || { status: 502, message: 'No upstream API key available' };
+    anthropicError(res, failure.status, errorTypeForStatus(failure.status), failure.message);
     return;
   }
 
@@ -632,7 +691,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'HEAD' && pathname === '/') { res.writeHead(200); res.end(); return; }
   if (pathname === '/health' || pathname === '/') {
     if (req.method !== 'GET') { anthropicError(res, 405, 'invalid_request_error', 'Method not allowed'); return; }
-    sendJson(res, 200, { ok: true, upstream_base: cfg.upstreamBase, default_model: cfg.defaultModel || null });
+    sendJson(res, 200, {
+      ok: true, upstream_base: cfg.upstreamBase, default_model: cfg.defaultModel || null,
+      upstream_key_count: cfg.upstreamKeys.length, keys: keyPoolStatus(),
+    });
     return;
   }
 
@@ -668,7 +730,7 @@ const server = http.createServer(async (req, res) => {
 // ---------------------------------------------------------------------- boot
 const missing = [];
 if (!cfg.upstreamBase) missing.push('UPSTREAM_BASE_URL');
-if (!cfg.upstreamKey) missing.push('UPSTREAM_API_KEY (or OPENAI_API_KEY)');
+if (!cfg.upstreamKeys.length) missing.push('UPSTREAM_API_KEY (or UPSTREAM_API_KEYS)');
 if (missing.length) {
   console.error(`[proxy] Missing required env: ${missing.join(', ')}. Copy .env.example to .env and fill it in.`);
   process.exit(1);
@@ -687,7 +749,7 @@ function writeActiveLog() {
   const line =
     `${new Date().toISOString()} proxy active: ` +
     `http://${cfg.host}:${cfg.port} -> ${cfg.upstreamBase} ` +
-    `model=${models.length ? models.join(',') : '(passthrough)'}\n`;
+    `model=${models.length ? models.join(',') : '(passthrough)'} keys=${cfg.upstreamKeys.length}\n`;
   try {
     writeFileSync(isAbsolute(name) ? name : join(here, name), line);
   } catch (e) {
