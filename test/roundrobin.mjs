@@ -54,7 +54,8 @@ function startProxy(port, extraEnv) {
       ...process.env,
       PORT: String(port), HOST: '127.0.0.1', LOG_FILE: 'none',
       UPSTREAM_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
-      UPSTREAM_API_KEYS: 'key-a,key-b',
+      // Deliberately messy formatting: quotes + comma+space separators.
+      UPSTREAM_API_KEYS: '"key-a", key-b',
       DEFAULT_MODEL: 'mock-model',
       PROXY_API_KEY: 'proxy-secret',
       ...extraEnv,
@@ -113,10 +114,10 @@ try {
 
   const health2 = await (await fetch('http://127.0.0.1:18788/health')).json();
   assert.deepEqual(health2.keys, [
-    { index: 0, requests: 4 },
-    { index: 1, requests: 3 },
+    { index: 0, requests: 4, key_suffix: 'ey-a' },
+    { index: 1, requests: 3, key_suffix: 'ey-b' },
   ]);
-  ok('health reports per-key distributed request counts');
+  ok('health reports per-key distributed request counts (messy env list still parsed to 2 keys)');
 
   proxy1.child.kill();
   proxy1 = null;

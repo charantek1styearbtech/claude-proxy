@@ -47,9 +47,11 @@ function intEnv(name, fallback) {
 const truthy = (v) => ['1', 'true', 'yes'].includes(String(v ?? '').toLowerCase());
 
 function parseKeyList(raw) {
+  // Accept comma-, whitespace-, semicolon- or newline-separated lists, with
+  // optional surrounding quotes/brackets (common paste mistakes in dashboards).
   const out = [];
-  for (const part of String(raw || '').split(/[,\n]/)) {
-    const k = part.trim();
+  for (const part of String(raw || '').split(/[\s,;[\]]+/)) {
+    const k = part.trim().replace(/^["']+|["']+$/g, '');
     if (k && !out.includes(k)) out.push(k);
   }
   return out;
@@ -502,7 +504,13 @@ function pickUpstreamKey(tried) {
   return null;
 }
 function keyPoolStatus() {
-  return keyPool.map((state, index) => ({ index, requests: state.requests }));
+  // key_suffix (last 4 chars) lets the owner verify which keys the server
+  // actually loaded from env without exposing any secret material.
+  return keyPool.map((state, index) => ({
+    index,
+    requests: state.requests,
+    key_suffix: state.key.slice(-4),
+  }));
 }
 
 // ------------------------------------------------------------------- upstream
