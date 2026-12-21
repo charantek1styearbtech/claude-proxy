@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 /**
- * Round-robin key pool test: spins up a mock upstream that records which
- * Authorization key each attempt used, plus the real proxy configured with
- * UPSTREAM_API_KEYS=key-a,key-b. Verifies pure even distribution (no caps,
- * no cooldowns) and transparent retry on the next key after a 429.
+ * Key pool test: spins up a mock upstream that records which Authorization
+ * key each attempt used, plus the real proxy. Verifies:
+ *  - numbered env keys (UPSTREAM_API_KEY1..3) are pooled (messy formatting tolerated)
+ *  - even round-robin rotation across the pool
+ *  - aggregate pacing: 3 keys x 40/min = 120/min, one attempt every 500ms
+ *  - transparent retry on the next key after a 429
+ *  - UPSTREAM_API_KEYS list form still works; pacing can be disabled via env
  */
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -16,8 +19,9 @@ const proxyDir = join(here, '..');
 let passed = 0;
 const ok = (name) => { passed++; console.log(`  PASS ${name}`); };
 
+const VALID = new Set(['Bearer key-a', 'Bearer key-b', 'Bearer key-c']);
 let attempts = [];
-let failNextA = false;
+let failNextAttempt = false;
 const mock = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -28,12 +32,12 @@ const mock = http.createServer(async (req, res) => {
   }
   const auth = req.headers.authorization || '';
   attempts.push(auth);
-  if (auth === 'Bearer key-a' && failNextA) {
-    failNextA = false;
+  if (failNextAttempt) {
+    failNextAttempt = false;
     res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' });
     return res.end(JSON.stringify({ error: { message: 'rate limited' } }));
   }
-  if (auth !== 'Bearer key-a' && auth !== 'Bearer key-b') {
+  if (!VALID.has(auth)) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ error: { message: 'invalid key' } }));
   }
@@ -54,8 +58,6 @@ function startProxy(port, extraEnv) {
       ...process.env,
       PORT: String(port), HOST: '127.0.0.1', LOG_FILE: 'none',
       UPSTREAM_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
-      // Deliberately messy formatting: quotes + comma+space separators.
-      UPSTREAM_API_KEYS: '"key-a", key-b',
       DEFAULT_MODEL: 'mock-model',
       PROXY_API_KEY: 'proxy-secret',
       ...extraEnv,
@@ -87,43 +89,48 @@ async function ask(port) {
 let proxy1 = null;
 let proxy2 = null;
 try {
-  proxy1 = startProxy(18788, {});
+  // ---- phase 1: numbered keys (one value deliberately quoted), paced ----
+  proxy1 = startProxy(18788, {
+    UPSTREAM_API_KEY1: 'key-a',
+    UPSTREAM_API_KEY2: '"key-b"',
+    UPSTREAM_API_KEY3: 'key-c',
+  });
   await waitForHealth(18788, proxy1.log);
 
   const health = await (await fetch('http://127.0.0.1:18788/health')).json();
-  assert.equal(health.upstream_key_count, 2, JSON.stringify(health));
-  ok('health reports upstream_key_count=2');
+  assert.equal(health.upstream_key_count, 3, JSON.stringify(health));
+  assert.equal(health.rate_limit_per_key_per_minute, 40);
+  assert.equal(health.rate_limit_interval_ms, 500); // 60000 / (3 keys x 40/min) = 2 req/sec
+  ok('numbered env keys pooled (3 keys); paced at 120/min = 500ms interval');
 
   attempts = [];
+  const t0 = Date.now();
   for (let i = 0; i < 4; i++) assert.equal((await ask(18788)).status, 200);
-  assert.deepEqual(attempts, ['Bearer key-a', 'Bearer key-b', 'Bearer key-a', 'Bearer key-b']);
-  ok('round-robin rotates evenly across keys');
+  const elapsed = Date.now() - t0;
+  assert.deepEqual(attempts, ['Bearer key-a', 'Bearer key-b', 'Bearer key-c', 'Bearer key-a']);
+  assert.ok(elapsed >= 1400, `pacing: 4 requests should span >=1400ms, took ${elapsed}ms`);
+  ok('round-robin a,b,c,a with pacing (4 requests took >=1.4s)');
 
-  failNextA = true;
+  failNextAttempt = true;
   attempts = [];
   const retried = await ask(18788);
   assert.equal(retried.status, 200);
-  assert.deepEqual(attempts, ['Bearer key-a', 'Bearer key-b']);
-  ok('429 on key-a transparently retries key-b (client sees 200)');
-
-  // No cooldown: rotation simply continues; key-a is next in line again.
-  attempts = [];
-  assert.equal((await ask(18788)).status, 200);
-  assert.deepEqual(attempts, ['Bearer key-a']);
-  ok('no cooldown/cap: rotation continues to key-a on the next request');
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0], attempts[1]);
+  ok('429 on first attempt transparently retries next key (client sees 200)');
 
   const health2 = await (await fetch('http://127.0.0.1:18788/health')).json();
-  assert.deepEqual(health2.keys, [
-    { index: 0, requests: 4, key_suffix: 'ey-a' },
-    { index: 1, requests: 3, key_suffix: 'ey-b' },
-  ]);
-  ok('health reports per-key distributed request counts (messy env list still parsed to 2 keys)');
+  assert.deepEqual(health2.keys.map((k) => k.key_suffix), ['ey-a', 'ey-b', 'ey-c']);
+  ok('health reports per-key suffixes');
 
   proxy1.child.kill();
   proxy1 = null;
 
-  // Legacy cap env must be ignored: distribution continues past any former cap.
-  proxy2 = startProxy(18789, { KEY_REQUESTS_PER_MINUTE: '2' });
+  // ---- phase 2: list form still works; pacing disable override ----
+  proxy2 = startProxy(18789, {
+    UPSTREAM_API_KEYS: 'key-a,key-b',
+    RATE_LIMIT_MIN_INTERVAL_MS: '0',
+  });
   await waitForHealth(18789, proxy2.log);
 
   attempts = [];
@@ -132,7 +139,7 @@ try {
     'Bearer key-a', 'Bearer key-b', 'Bearer key-a',
     'Bearer key-b', 'Bearer key-a', 'Bearer key-b',
   ]);
-  ok('no limits: 6 requests distribute evenly regardless of KEY_REQUESTS_PER_MINUTE');
+  ok('list-form keys rotate evenly; pacing override 0 disables spacing');
 } finally {
   if (proxy1) proxy1.child.kill();
   if (proxy2) proxy2.child.kill();

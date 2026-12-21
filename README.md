@@ -35,13 +35,18 @@ Fill in at minimum:
 Optional: `SONNET_MODEL` / `OPUS_MODEL` / `HAIKU_MODEL` for per-alias
 mapping, or `MODEL_MAP={"claude-sonnet-4-5":"<id>"}` for exact overrides.
 
-**Multiple upstream keys (load distribution):** set
-`UPSTREAM_API_KEYS=key1,key2,key3` instead of a single `UPSTREAM_API_KEY`.
-Requests rotate round-robin evenly across the pool — no per-key caps or
-cooldowns. A `429`, `401`/`403`, or `5xx` from one key retries the next key
-transparently before responding.
-On Render, add `UPSTREAM_API_KEYS` in the dashboard env (comma-separated)
-and redeploy; `/health` shows `upstream_key_count` and per-key request counts.
+**Multiple upstream keys (distribution + rate protection):** set numbered
+keys `UPSTREAM_API_KEY1`, `UPSTREAM_API_KEY2`, … (or one comma-separated
+`UPSTREAM_API_KEYS=key1,key2,key3` list) instead of a single
+`UPSTREAM_API_KEY`. Requests rotate round-robin across the pool and are
+paced to the aggregate budget — each key's per-minute cap
+(`KEY_REQUESTS_PER_MINUTE`, default 40) times the key count, e.g. 3 keys ×
+40 = **120 req/min = 2 req/sec** (one attempt every 500ms). Bursts queue on
+the pacer instead of tripping upstream limits, and a `429`, `401`/`403`,
+or `5xx` from one key retries the next key transparently.
+On Render, add the numbered env vars in the dashboard and redeploy;
+/health shows `upstream_key_count`, `rate_limit_per_key_per_minute`,
+`rate_limit_interval_ms`, and per-key request counts/suffixes.
 See `.env.example` for provider quirks (`USE_MAX_COMPLETION_TOKENS`,
 `DISABLE_STREAM_USAGE`, `STRIP_SAMPLING_PARAMS`, `UPSTREAM_EXTRA_HEADERS`).
 

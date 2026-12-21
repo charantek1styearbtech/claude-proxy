@@ -57,8 +57,26 @@ function parseKeyList(raw) {
   return out;
 }
 const singleUpstreamKey = env.UPSTREAM_API_KEY || env.OPENAI_API_KEY || '';
-const upstreamKeys = parseKeyList(env.UPSTREAM_API_KEYS);
+const numberedUpstreamKeys = [];
+for (let i = 1; ; i += 1) {
+  const vals = parseKeyList(env[`UPSTREAM_API_KEY${i}`]);
+  if (!vals.length) break;
+  numberedUpstreamKeys.push(...vals);
+}
+// Precedence: numbered UPSTREAM_API_KEY1..N, then the UPSTREAM_API_KEYS
+// list, then the single UPSTREAM_API_KEY. De-duplicated, order preserved.
+const upstreamKeys = [...new Set([
+  ...numberedUpstreamKeys,
+  ...parseKeyList(env.UPSTREAM_API_KEYS),
+])];
 if (!upstreamKeys.length && singleUpstreamKey) upstreamKeys.push(singleUpstreamKey);
+// Per-key budget (default 40/min, NVIDIA free tier). The aggregate pacing
+// interval spreads attempts evenly: keys x per-key cap per minute, e.g.
+// 3 keys x 40/min = 120/min = one attempt every 500ms (2 req/sec).
+const keyRequestsPerMinute = intEnv('KEY_REQUESTS_PER_MINUTE', 40);
+const rateLimitIntervalMs = env.RATE_LIMIT_MIN_INTERVAL_MS !== undefined
+  ? Math.max(0, parseInt(env.RATE_LIMIT_MIN_INTERVAL_MS, 10) || 0)
+  : (upstreamKeys.length ? Math.ceil(60000 / (upstreamKeys.length * keyRequestsPerMinute)) : 0);
 
 const cfg = {
   port: intEnv('PORT', 8787),
@@ -66,8 +84,11 @@ const cfg = {
   upstreamBase: normalizeBase(env.UPSTREAM_BASE_URL || env.OPENAI_BASE_URL || ''),
   upstreamKey: singleUpstreamKey,
   // Multiple upstream keys are pooled round-robin so load spreads evenly
-  // across keys. Single key works as before.
+  // across keys, paced to the aggregate per-key rate budget (see above).
+  // Single key works as before.
   upstreamKeys,
+  keyRequestsPerMinute,
+  rateLimitIntervalMs,
   proxyKey: env.PROXY_API_KEY || '',
   defaultModel: env.DEFAULT_MODEL || env.MODEL || env.UPSTREAM_MODEL || '',
   sonnetModel: env.SONNET_MODEL || '',
@@ -503,6 +524,18 @@ function pickUpstreamKey(tried) {
   }
   return null;
 }
+// Leaky-bucket pacer: reserves the next dispatch slot and sleeps until it.
+// Concurrent handlers reserve slots synchronously in call order (FIFO).
+let nextPacingSlotAt = 0;
+async function acquirePacingSlot() {
+  if (!cfg.rateLimitIntervalMs || cfg.rateLimitIntervalMs <= 0) return;
+  const now = Date.now();
+  const slot = Math.max(now, nextPacingSlotAt);
+  nextPacingSlotAt = slot + cfg.rateLimitIntervalMs;
+  const wait = slot - now;
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+}
+
 function keyPoolStatus() {
   // key_suffix (last 4 chars) lets the owner verify which keys the server
   // actually loaded from env without exposing any secret material.
@@ -603,6 +636,8 @@ async function handleMessages(req, res) {
     const picked = pickUpstreamKey(triedKeys);
     if (!picked) break;
     triedKeys.add(picked.key);
+    await acquirePacingSlot();
+    if (clientGone) { if (timer) clearTimeout(timer); return; }
     let resp;
     try {
       resp = await fetch(upstreamUrl('chat/completions'), {
@@ -702,6 +737,8 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       ok: true, upstream_base: cfg.upstreamBase, default_model: cfg.defaultModel || null,
       upstream_key_count: cfg.upstreamKeys.length, keys: keyPoolStatus(),
+      rate_limit_per_key_per_minute: cfg.keyRequestsPerMinute,
+      rate_limit_interval_ms: cfg.rateLimitIntervalMs,
     });
     return;
   }

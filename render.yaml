@@ -17,7 +17,13 @@ services:
       - key: UPSTREAM_API_KEY
         sync: false # secret — entered in the dashboard, never committed
       - key: UPSTREAM_API_KEYS
-        sync: false # optional comma-separated key pool for round-robin (overrides UPSTREAM_API_KEY)
+        sync: false # optional comma-separated key pool (fallback if no numbered keys are set)
+      - key: UPSTREAM_API_KEY1
+        sync: false # numbered keys take precedence; pool is paced at 40/min/key by default
+      - key: UPSTREAM_API_KEY2
+        sync: false
+      - key: UPSTREAM_API_KEY3
+        sync: false
       - key: DEFAULT_MODEL
         sync: false # e.g. deepseek-chat — exact id from your provider
       - key: PROXY_API_KEY
